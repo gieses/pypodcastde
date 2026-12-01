@@ -46,6 +46,11 @@ uv run pypodcastde mine              # Download it.
 ```
 
 The first run can fetch a show's whole back catalogue. Later runs skip episodes you already have.
+Episodes reported by ARD as having no audio, or whose audio URLs permanently return 403, 404, or
+410, are saved by episode ID in the destination's `blacklist.json` and are not requested again.
+Use `pypodcastde mine --clear-blacklist` to retry them; the option clears each show's blacklist once.
+Use `pypodcastde mine --min-date 20261001` (or `--min-data`) to consider only episodes published
+on or after 1 October 2026.
 
 ### Shows and folders
 

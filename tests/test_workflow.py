@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -63,3 +64,18 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(cli.main(["schedule"]), 130)
             self.assertEqual(update.call_count, 2)
             self.assertEqual([c.args[0] for c in sleep.call_args_list], [86370, 86340])
+
+    def test_schedule_clears_blacklist_only_once(self):
+        with (
+            patch.object(cli, "update", side_effect=[0, 0]) as update,
+            patch.object(cli.time, "monotonic", side_effect=[0, 86400, 86400, 172800]),
+            patch.object(cli.time, "sleep", side_effect=[None, KeyboardInterrupt]),
+        ):
+            self.assertEqual(cli.main(["schedule", "--clear-blacklist"]), 130)
+        self.assertTrue(update.call_args_list[0].kwargs["clear_blacklist"])
+        self.assertFalse(update.call_args_list[1].kwargs["clear_blacklist"])
+
+    def test_min_data_alias_is_parsed_as_a_date(self):
+        with patch.object(cli, "update", return_value=0) as update:
+            self.assertEqual(cli.main(["mine", "--min-data", "20261001"]), 0)
+        self.assertEqual(update.call_args.kwargs["min_date"], date(2026, 10, 1))

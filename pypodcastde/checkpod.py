@@ -8,10 +8,12 @@ import re
 import sys
 import time
 import urllib.request
+from datetime import date
 from pathlib import Path
 
 from loguru import logger
 
+from .blacklist import Blacklist, is_permanently_unavailable
 from .catalogue import Audio, CatalogueData, Episode
 from .modes import add_mode_options
 from .reporting import configure_logging, report_run
@@ -132,6 +134,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--out", type=Path, default=OUT_DIR, help="output directory")
     parser.add_argument("-n", "--limit", type=int, help="only the N newest episodes")
+    parser.add_argument(
+        "--clear-blacklist",
+        action="store_true",
+        help="retry episodes previously cached as unavailable",
+    )
     add_mode_options(parser)
     args = parser.parse_args()
     configure_logging()
@@ -139,7 +146,14 @@ def main() -> int:
         summary.crawl(
             SHOW_PREFIX,
             lambda: mine(
-                SHOW_ID, SHOW_PREFIX, args.out, args.dry_run, args.limit, force=args.force
+                SHOW_ID,
+                SHOW_PREFIX,
+                args.out,
+                args.dry_run,
+                args.limit,
+                force=args.force,
+                clear_blacklist=args.clear_blacklist,
+                min_date=args.min_date,
             ),
         )
     return summary.status
@@ -153,28 +167,43 @@ def mine(
     limit: int | None = None,
     *,
     force: bool = False,
+    clear_blacklist: bool = False,
+    min_date: date | None = None,
 ) -> int:
     """Preview or download the selected episodes; return nonzero for failed downloads."""
     if not dry_run:
         out.mkdir(parents=True, exist_ok=True)
+    blacklist = Blacklist(out, clear=clear_blacklist)
     episodes = fetch_episodes(show_id)
     logger.info("Found {} episodes", len(episodes))
+    if min_date is not None:
+        episodes = [
+            episode
+            for episode in episodes
+            if date.fromisoformat(episode["publishDate"][:10]) >= min_date
+        ]
     if limit:
         episodes = episodes[:limit]
 
     used_names: set[str] = set()
     metadata, failed = [], 0
-    downloaded = planned = skipped = unavailable = 0
+    downloaded = planned = skipped = unavailable = blacklisted = 0
     for ep in sorted(episodes, key=lambda e: e["publishDate"]):
         candidates = audio_candidates(ep["audios"])
-        if not candidates:
-            unavailable += 1
-            logger.warning("No audio available: {}", ep["title"])
-            continue
         name = f"{prefix} - {ep['publishDate'][:10]} - {clean_title(ep['title'], prefix)}"
         if name.lower() in used_names:
             name += f" ({hashlib.sha256(ep['id'].encode()).hexdigest()[:12]})"
         used_names.add(name.lower())
+        if ep["id"] in blacklist:
+            blacklisted += 1
+            logger.info("Previously unavailable, skipping: {}", name)
+            continue
+        if not candidates:
+            unavailable += 1
+            if not dry_run:
+                blacklist.add(ep["id"])
+            logger.warning("No audio available: {}", ep["title"])
+            continue
 
         entry = {
             "file": None,
@@ -196,7 +225,7 @@ def mine(
         if dry_run:
             planned += 1
             continue
-        last_exc = None
+        errors: list[OSError | ValueError | http.client.HTTPException] = []
         for audio in candidates:
             target = out / (name + extension(audio))
             try:
@@ -204,7 +233,7 @@ def mine(
                 entry["file"] = target.name
                 break
             except (OSError, ValueError, http.client.HTTPException) as exc:
-                last_exc = exc
+                errors.append(exc)
         if entry["file"]:
             downloaded += 1
             metadata.append(entry)
@@ -213,19 +242,25 @@ def mine(
             if existing:
                 entry["file"] = existing[0].name
                 metadata.append(entry)
-            logger.error("Could not download {}: {}", name, last_exc)
+            logger.error("Could not download {}: {}", name, errors[-1])
+            if is_permanently_unavailable(errors):
+                blacklist.add(ep["id"])
+                logger.info("Cached as unavailable: {}", ep["id"])
 
     if not dry_run:
+        blacklist.save()
         manifest = out / "episodes.json"
         temporary = manifest.with_suffix(".json.part")
         temporary.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(manifest)
     logger.info(
-        "Episodes | downloaded: {} | planned: {} | existing: {} | unavailable: {} | failed: {}",
+        "Episodes | downloaded: {} | planned: {} | existing: {} | unavailable: {} | "
+        "blacklisted: {} | failed: {}",
         downloaded,
         planned,
         skipped,
         unavailable,
+        blacklisted,
         failed,
     )
     return 1 if failed else 0

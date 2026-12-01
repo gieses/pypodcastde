@@ -6,11 +6,13 @@ import http.client
 import json
 import re
 import sys
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from loguru import logger
 
+from .blacklist import Blacklist, is_permanently_unavailable
 from .catalogue import Audio, Episode
 from .checkpod import download, graphql
 from .modes import add_mode_options
@@ -91,29 +93,63 @@ def main() -> int:
     """Run the standalone Nico downloader and report its exit status."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-o", "--out", type=Path, default=OUT_DIR)
+    parser.add_argument(
+        "--clear-blacklist",
+        action="store_true",
+        help="retry episodes previously cached as unavailable",
+    )
     add_mode_options(parser)
     args = parser.parse_args()
     configure_logging()
     with report_run(args.dry_run, args.force) as summary:
-        summary.crawl(SHOW_PREFIX, lambda: mine(args.out, args.dry_run, force=args.force))
+        summary.crawl(
+            SHOW_PREFIX,
+            lambda: mine(
+                args.out,
+                args.dry_run,
+                force=args.force,
+                clear_blacklist=args.clear_blacklist,
+                min_date=args.min_date,
+            ),
+        )
     return summary.status
 
 
-def mine(out: Path, dry_run: bool, *, force: bool = False) -> int:
+def mine(
+    out: Path,
+    dry_run: bool,
+    *,
+    force: bool = False,
+    clear_blacklist: bool = False,
+    min_date: date | None = None,
+) -> int:
     """Preview or save available Nico MP3s and index successful files outside preview mode."""
+    blacklist = Blacklist(out, clear=clear_blacklist)
     episodes = fetch_episodes()
     logger.info("Found {} episodes", len(episodes))
+    if min_date is not None:
+        episodes = [
+            episode
+            for episode in episodes
+            if date.fromisoformat(episode["publishDate"][:10]) >= min_date
+        ]
     if not dry_run:
         out.mkdir(parents=True, exist_ok=True)
 
     metadata = []
     used_names = set()
-    failed = downloaded = skipped = unavailable = planned = 0
+    failed = downloaded = skipped = unavailable = planned = blacklisted = 0
     for episode in episodes:
         name = episode_filename(episode, used_names)
+        if episode["id"] in blacklist:
+            blacklisted += 1
+            logger.info("Previously unavailable, skipping: {}", name)
+            continue
         urls = mp3_urls(episode.get("audios"))
         if not urls:
             unavailable += 1
+            if not dry_run:
+                blacklist.add(episode["id"])
             logger.warning("No MP3 available: {}", episode["title"])
             continue
         target = out / name
@@ -126,16 +162,21 @@ def mine(out: Path, dry_run: bool, *, force: bool = False) -> int:
             continue
         else:
             logger.info("Downloading: {}", name)
+            errors: list[OSError | ValueError | http.client.HTTPException] = []
             for url in urls:
                 try:
                     download(url, target)
                     downloaded += 1
                     break
                 except (OSError, ValueError, http.client.HTTPException) as exc:
+                    errors.append(exc)
                     logger.warning("Audio variant failed for {}: {}", name, exc)
             else:
                 failed += 1
                 logger.error("All audio variants failed: {}", name)
+                if is_permanently_unavailable(errors):
+                    blacklist.add(episode["id"])
+                    logger.info("Cached as unavailable: {}", episode["id"])
                 if not existing:
                     continue
         metadata.append(
@@ -151,16 +192,19 @@ def mine(out: Path, dry_run: bool, *, force: bool = False) -> int:
         )
 
     if not dry_run:
+        blacklist.save()
         manifest = out / "episodes.json"
         temporary = manifest.with_suffix(".json.part")
         temporary.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
         temporary.replace(manifest)
     logger.info(
-        "Episodes | downloaded: {} | planned: {} | existing: {} | unavailable: {} | failed: {}",
+        "Episodes | downloaded: {} | planned: {} | existing: {} | unavailable: {} | "
+        "blacklisted: {} | failed: {}",
         downloaded,
         planned,
         skipped,
         unavailable,
+        blacklisted,
         failed,
     )
     return 1 if failed else 0

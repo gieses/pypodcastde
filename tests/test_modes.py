@@ -2,6 +2,7 @@ import io
 import tempfile
 import unittest
 from contextlib import ExitStack
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -91,3 +92,53 @@ class ModeTests(unittest.TestCase):
                             video.mine("https://example.org/video", out, dry_run, force=force), 0
                         )
             self.assertEqual(archive.read_text(), "generic missing\n")
+
+    def test_min_date_filters_audio_and_video(self):
+        episodes = [
+            {
+                "id": published,
+                "title": published,
+                "publishDate": published,
+                "duration": 1,
+                "audios": [{"url": f"https://example.org/{published}.mp3"}],
+            }
+            for published in ("2026-09-30", "2026-10-01", "2026-10-02")
+        ]
+        for backend in (checkpod, nico):
+            with self.subTest(backend=backend.__name__), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                args = (backend.SHOW_ID, backend.SHOW_PREFIX, out) if backend is checkpod else (out,)
+                with (
+                    patch.object(backend, "fetch_episodes", return_value=episodes),
+                    patch.object(
+                        backend,
+                        "download",
+                        side_effect=lambda _, path: path.write_bytes(b"audio"),
+                    ) as download,
+                ):
+                    self.assertEqual(
+                        backend.mine(*args, False, min_date=date(2026, 10, 1)),
+                        0,
+                    )
+                    self.assertEqual(download.call_count, 2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+
+            def inspect_options(downloader, urls):
+                self.assertEqual(downloader.params["dateafter"], "20261001")
+                return 0
+
+            with (
+                patch.object(video.YoutubeDL, "download", inspect_options),
+                patch.object(video.shutil, "which", return_value="installed"),
+            ):
+                self.assertEqual(
+                    video.mine(
+                        "https://example.org/video",
+                        out,
+                        False,
+                        min_date=date(2026, 10, 1),
+                    ),
+                    0,
+                )

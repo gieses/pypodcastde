@@ -1,6 +1,7 @@
 """Extract MP3s from video sources using yt-dlp and FFmpeg."""
 
 import shutil
+from datetime import date
 from pathlib import Path
 
 from loguru import logger
@@ -29,7 +30,14 @@ class LoggedYoutubeDL(YoutubeDL):
         logger.info(message)
 
 
-def mine(url: str, out: Path, dry_run: bool, *, force: bool = False) -> int:
+def mine(
+    url: str,
+    out: Path,
+    dry_run: bool,
+    *,
+    force: bool = False,
+    min_date: date | None = None,
+) -> int:
     """Preview or extract audio from a video or playlist and return yt-dlp's status."""
     if not dry_run and not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
         raise RuntimeError("Video conversion requires ffmpeg and ffprobe on PATH")
@@ -68,6 +76,8 @@ def mine(url: str, out: Path, dry_run: bool, *, force: bool = False) -> int:
         "ignoreerrors": True,  # Continue a playlist; download() returns nonzero on failure.
         "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3"}],
     }
+    if min_date is not None:
+        options["dateafter"] = min_date.strftime("%Y%m%d")
     if dry_run:
         options["forceprint"] = {"video": ["Would download: %(title)s"]}
     with LoggedYoutubeDL(options) as downloader:
